@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
+using System.Threading;
 using FFMpegCore;
 using NLog;
 using NzbDrone.Common.Disk;
@@ -29,16 +30,22 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
         private static readonly string[] HlgTransferFunctions = { "arib-std-b67" };
         private static readonly string[] PqTransferFunctions = { "smpte2084" };
         private static readonly string[] ValidHdrTransferFunctions = HlgTransferFunctions.Concat(PqTransferFunctions).ToArray();
+        private static readonly TimeSpan ProbeTimeout = TimeSpan.FromMinutes(5);
 
         // Fork: media info of a file whose path, size and last write time are unchanged is read from this cache instead
         // of running ffprobe again (upstream's TODO below). Completed downloads that cannot be imported (not an upgrade,
         // episode not in the release, unparsable) are evaluated again on every ProcessMonitoredDownloads (every minute),
         // and each evaluation probed every file again: 217 such downloads kept ffprobe at ~1 run per second, reading up
         // to 50 MB each (2026-12-13).
-        private readonly MediaInfoCache _cache = new MediaInfoCache(4000);
+        // Size: those downloads held 153 video files (54 on a second instance), and an entry is ffprobe's JSON plus the
+        // model, ~20 KB (up to ~50 KB). They are evaluated in the same order every minute, so a cache smaller than that
+        // set would miss on every lookup (least-recently-used evicts each file just before it is needed again): 2000
+        // entries keep room for a far larger backlog in ~40 MB (under 100 MB at the largest entries seen).
+        private readonly MediaInfoCache _cache = new MediaInfoCache(2000);
 
-        // the ffprobe call (filename, custom arguments); replaced in tests to count probes
-        internal Func<string, string, IMediaAnalysis> Analyse { get; set; } = (filename, arguments) => FFProbe.Analyse(filename, customArguments: arguments);
+        // the ffprobe call (filename, custom arguments, cancellation); replaced in tests to count probes
+        internal Func<string, string, CancellationToken, IMediaAnalysis> Analyse { get; set; } = (filename, arguments, cancellationToken) =>
+            FFProbe.AnalyseAsync(filename, customArguments: arguments, cancellationToken: cancellationToken).GetAwaiter().GetResult();
 
         public VideoFileInfoReader(IDiskProvider diskProvider, Logger logger)
         {
@@ -88,12 +95,14 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
             {
                 _logger.Debug("Getting media info from {0}", filename);
 
-                var analysis = Analyse(filename, "-probesize 50000000");
+                using var cts = new CancellationTokenSource(ProbeTimeout);
+
+                var analysis = Analyse(filename, "-probesize 50000000", cts.Token);
                 var primaryVideoStream = GetPrimaryVideoStream(analysis);
 
                 if (analysis.PrimaryAudioStream?.ChannelLayout.IsNullOrWhiteSpace() ?? true)
                 {
-                    analysis = Analyse(filename, "-probesize 150000000 -analyzeduration 150000000");
+                    analysis = Analyse(filename, "-probesize 150000000 -analyzeduration 150000000", cts.Token);
                 }
 
                 var mediaInfoModel = new MediaInfoModel();
@@ -191,7 +200,7 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
                 if (PqTransferFunctions.Contains(mediaInfoModel.VideoTransferCharacteristics))
                 {
                     var videoStreamIndex = analysis.VideoStreams.ToList().FindIndex(stream => stream.Index == primaryVideoStream?.Index);
-                    frames = FFProbe.GetFrames(filename, customArguments: $"-read_intervals \"%+#1\" -select_streams v:{(videoStreamIndex == -1 ? 0 : videoStreamIndex)}");
+                    frames = FFProbe.GetFramesAsync(filename, customArguments: $"-read_intervals \"%+#1\" -select_streams v:{(videoStreamIndex == -1 ? 0 : videoStreamIndex)}", cancellationToken: cts.Token).GetAwaiter().GetResult();
                 }
 
                 var streamSideData = primaryVideoStream?.SideData ?? new List<IReadOnlyDictionary<string, JsonNode>>().AsReadOnly();

@@ -104,11 +104,11 @@ namespace NzbDrone.Core.Test.MediaFiles.MediaInfo
         {
             var probes = new List<string>();
             var probe = Subject.Analyse;
-            Subject.Analyse = (filename, arguments) =>
+            Subject.Analyse = (filename, arguments, cancellationToken) =>
             {
                 probes.Add(filename);
 
-                return probe(filename, arguments);
+                return probe(filename, arguments, cancellationToken);
             };
 
             return probes;
