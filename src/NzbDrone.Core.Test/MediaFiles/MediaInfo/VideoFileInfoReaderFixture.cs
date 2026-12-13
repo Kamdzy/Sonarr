@@ -37,6 +37,84 @@ namespace NzbDrone.Core.Test.MediaFiles.MediaInfo
         }
 
         [Test]
+        public void should_not_probe_again_while_the_file_is_unchanged()
+        {
+            var path = Path.Combine(TestContext.CurrentContext.TestDirectory, "Files", "Media", "H264_sample.mp4");
+            var probes = CountProbes();
+
+            var first = Subject.GetMediaInfo(path);
+            var second = Subject.GetMediaInfo(path);
+
+            probes.Count.Should().Be(1);
+            second.Should().NotBeSameAs(first);
+            second.Should().BeEquivalentTo(first);
+            second.Title.Should().Be("Sample Title");
+        }
+
+        [Test]
+        public void should_probe_again_when_the_file_changed()
+        {
+            var path = Path.Combine(TestContext.CurrentContext.TestDirectory, "Files", "Media", "H264_sample.mp4");
+            var probes = CountProbes();
+            var written = new System.DateTime(2026, 12, 13, 10, 0, 0, System.DateTimeKind.Utc);
+
+            Mocker.GetMock<IDiskProvider>()
+                  .Setup(s => s.FileGetLastWrite(It.IsAny<string>()))
+                  .Returns(() => written);
+
+            Subject.GetMediaInfo(path);
+            written = written.AddMinutes(1);
+            Subject.GetMediaInfo(path);
+
+            probes.Count.Should().Be(2);
+        }
+
+        [Test]
+        public void should_not_let_a_caller_change_the_cached_media_info()
+        {
+            var path = Path.Combine(TestContext.CurrentContext.TestDirectory, "Files", "Media", "H264_sample.mp4");
+
+            var first = Subject.GetMediaInfo(path);
+            first.VideoFormat = "changed";
+            first.AudioStreams.Clear();
+
+            var second = Subject.GetMediaInfo(path);
+
+            second.VideoFormat.Should().Be("h264");
+            second.AudioStreams.Should().NotBeEmpty();
+        }
+
+        [Test]
+        public void cache_should_drop_the_least_recently_used_entry_when_full()
+        {
+            var cache = new MediaInfoCache(2);
+
+            cache.Add("a", new MediaInfoModel { VideoFormat = "a" });
+            cache.Add("b", new MediaInfoModel { VideoFormat = "b" });
+            cache.TryGet("a", out _).Should().BeTrue();
+            cache.Add("c", new MediaInfoModel { VideoFormat = "c" });
+
+            cache.Count.Should().Be(2);
+            cache.TryGet("b", out _).Should().BeFalse();
+            cache.TryGet("a", out var a).Should().BeTrue();
+            a.VideoFormat.Should().Be("a");
+        }
+
+        private List<string> CountProbes()
+        {
+            var probes = new List<string>();
+            var probe = Subject.Analyse;
+            Subject.Analyse = (filename, arguments) =>
+            {
+                probes.Add(filename);
+
+                return probe(filename, arguments);
+            };
+
+            return probes;
+        }
+
+        [Test]
         public void get_info()
         {
             var path = Path.Combine(TestContext.CurrentContext.TestDirectory, "Files", "Media", "H264_sample.mp4");

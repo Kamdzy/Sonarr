@@ -7,6 +7,7 @@ using FFMpegCore;
 using NLog;
 using NzbDrone.Common.Disk;
 using NzbDrone.Common.Extensions;
+using NzbDrone.Common.Serializer;
 
 namespace NzbDrone.Core.MediaFiles.MediaInfo
 {
@@ -28,6 +29,16 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
         private static readonly string[] HlgTransferFunctions = { "arib-std-b67" };
         private static readonly string[] PqTransferFunctions = { "smpte2084" };
         private static readonly string[] ValidHdrTransferFunctions = HlgTransferFunctions.Concat(PqTransferFunctions).ToArray();
+
+        // Fork: media info of a file whose path, size and last write time are unchanged is read from this cache instead
+        // of running ffprobe again (upstream's TODO below). Completed downloads that cannot be imported (not an upgrade,
+        // episode not in the release, unparsable) are evaluated again on every ProcessMonitoredDownloads (every minute),
+        // and each evaluation probed every file again: 217 such downloads kept ffprobe at ~1 run per second, reading up
+        // to 50 MB each (2026-12-13).
+        private readonly MediaInfoCache _cache = new MediaInfoCache(4000);
+
+        // the ffprobe call (filename, custom arguments); replaced in tests to count probes
+        internal Func<string, string, IMediaAnalysis> Analyse { get; set; } = (filename, arguments) => FFProbe.Analyse(filename, customArguments: arguments);
 
         public VideoFileInfoReader(IDiskProvider diskProvider, Logger logger)
         {
@@ -52,18 +63,37 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
                 return null;
             }
 
-            // TODO: Cache media info by path, mtime and length so we don't need to read files multiple times
+            var key = $"{filename}|{_diskProvider.GetFileSize(filename)}|{_diskProvider.FileGetLastWrite(filename).Ticks}";
 
+            if (_cache.TryGet(key, out var cached))
+            {
+                _logger.Trace("Media info for {0} from the cache", filename);
+
+                return cached;
+            }
+
+            var mediaInfo = ReadMediaInfo(filename);
+
+            if (mediaInfo != null)
+            {
+                _cache.Add(key, mediaInfo);
+            }
+
+            return mediaInfo;
+        }
+
+        private MediaInfoModel ReadMediaInfo(string filename)
+        {
             try
             {
                 _logger.Debug("Getting media info from {0}", filename);
 
-                var analysis = FFProbe.Analyse(filename, customArguments: "-probesize 50000000");
+                var analysis = Analyse(filename, "-probesize 50000000");
                 var primaryVideoStream = GetPrimaryVideoStream(analysis);
 
                 if (analysis.PrimaryAudioStream?.ChannelLayout.IsNullOrWhiteSpace() ?? true)
                 {
-                    analysis = FFProbe.Analyse(filename, customArguments: "-probesize 150000000 -analyzeduration 150000000");
+                    analysis = Analyse(filename, "-probesize 150000000 -analyzeduration 150000000");
                 }
 
                 var mediaInfoModel = new MediaInfoModel();
@@ -299,6 +329,75 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
                 rawSideDataType.GetValue<string>().Equals(name, StringComparison.OrdinalIgnoreCase));
 
             return result != null;
+        }
+    }
+
+    // A bounded least-recently-used cache of media info. Entries are stored as JSON and every hit returns a new model,
+    // so a caller that changes the model it got cannot change what later callers get. Title is [JsonIgnore]d (it is not
+    // stored in the database) and is kept next to the JSON.
+    internal sealed class MediaInfoCache
+    {
+        private readonly int _capacity;
+        private readonly object _lock = new object();
+        private readonly Dictionary<string, LinkedListNode<(string Key, string Json, string Title)>> _entries = new Dictionary<string, LinkedListNode<(string Key, string Json, string Title)>>();
+        private readonly LinkedList<(string Key, string Json, string Title)> _order = new LinkedList<(string Key, string Json, string Title)>();
+
+        public MediaInfoCache(int capacity)
+        {
+            _capacity = capacity;
+        }
+
+        public int Count
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _entries.Count;
+                }
+            }
+        }
+
+        public bool TryGet(string key, out MediaInfoModel mediaInfo)
+        {
+            lock (_lock)
+            {
+                if (!_entries.TryGetValue(key, out var node))
+                {
+                    mediaInfo = null;
+
+                    return false;
+                }
+
+                _order.Remove(node);
+                _order.AddFirst(node);
+                mediaInfo = STJson.Deserialize<MediaInfoModel>(node.Value.Json);
+                mediaInfo.Title = node.Value.Title;
+
+                return true;
+            }
+        }
+
+        public void Add(string key, MediaInfoModel mediaInfo)
+        {
+            var entry = (key, STJson.ToJson(mediaInfo), mediaInfo.Title);
+
+            lock (_lock)
+            {
+                if (_entries.TryGetValue(key, out var existing))
+                {
+                    _order.Remove(existing);
+                }
+
+                _entries[key] = _order.AddFirst(entry);
+
+                while (_entries.Count > _capacity)
+                {
+                    var oldest = _order.Last;
+                    _order.RemoveLast();
+                    _entries.Remove(oldest.Value.Key);
+                }
+            }
         }
     }
 }
