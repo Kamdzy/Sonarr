@@ -401,7 +401,9 @@ namespace NzbDrone.Core.IndexerSearch
                     continue;
                 }
 
+                // Every episode's search finds mostly the same releases: keep one of each, not one per episode
                 downloadDecisions.AddRange(await SearchSingle(series, episode, monitoredOnly, userInvokedSearch, interactiveSearch));
+                downloadDecisions = DeDupeDecisions(downloadDecisions);
             }
 
             return DeDupeDecisions(downloadDecisions);
@@ -454,7 +456,9 @@ namespace NzbDrone.Core.IndexerSearch
 
             foreach (var episode in episodesToSearch.Where(ep => !allEpisodesAiredOrAiringSoon))
             {
+                // Every episode's search finds mostly the same releases: keep one of each, not one per episode
                 downloadDecisions.AddRange(await SearchAnime(series, episode, monitoredOnly, userInvokedSearch, interactiveSearch, true));
+                downloadDecisions = DeDupeDecisions(downloadDecisions);
             }
 
             return DeDupeDecisions(downloadDecisions);

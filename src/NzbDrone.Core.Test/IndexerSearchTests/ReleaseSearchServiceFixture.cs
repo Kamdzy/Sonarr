@@ -13,6 +13,7 @@ using NzbDrone.Core.DecisionEngine;
 using NzbDrone.Core.Indexers;
 using NzbDrone.Core.IndexerSearch;
 using NzbDrone.Core.IndexerSearch.Definitions;
+using NzbDrone.Core.Parser.Model;
 using NzbDrone.Core.Test.Framework;
 using NzbDrone.Core.Tv;
 
@@ -819,6 +820,83 @@ namespace NzbDrone.Core.Test.IndexerSearchTests
             allCriteria.Last().Should().BeOfType<SingleEpisodeSearchCriteria>();
             allCriteria.Last().As<SingleEpisodeSearchCriteria>().SeasonNumber.Should().Be(2);
             allCriteria.Last().As<SingleEpisodeSearchCriteria>().EpisodeNumber.Should().Be(3);
+        }
+
+        private DecisionMakerStub WithSpecials(int count)
+        {
+            var decisionMaker = new DecisionMakerStub();
+
+            Mocker.SetConstant<IMakeDownloadDecision>(decisionMaker);
+
+            Mocker.GetMock<IIndexerFactory>()
+                  .Setup(s => s.InteractiveSearchEnabled(true))
+                  .Returns(new List<IIndexer> { _mockIndexer.Object });
+
+            _xemSeries.UseSceneNumbering = false;
+
+            for (var i = 1; i <= count; i++)
+            {
+                WithEpisode(0, i, null, null);
+            }
+
+            WatchForSearchCriteria();
+
+            return decisionMaker;
+        }
+
+        [Test]
+        public async Task season_search_for_specials_should_return_the_least_rejected_decision_of_each_release()
+        {
+            var decisionMaker = WithSpecials(4);
+            decisionMaker.AcceptedInSearch = 3;
+
+            var decisions = await Subject.SeasonSearch(_xemSeries.Id, 0, false, false, true, true);
+
+            decisionMaker.Searches.Should().Be(5);
+            decisions.Select(d => d.RemoteEpisode.Release.Guid).Should().Equal("release0", "release1", "release2");
+            decisions.Should().OnlyContain(d => d.Approved);
+        }
+
+        [Test]
+        public async Task season_search_for_specials_should_not_hold_the_duplicates_of_earlier_searches()
+        {
+            var decisionMaker = WithSpecials(20);
+
+            await Subject.SeasonSearch(_xemSeries.Id, 0, false, false, true, true);
+
+            decisionMaker.Searches.Should().Be(21);
+            decisionMaker.MostAlive.Should().BeLessThan(15);
+        }
+
+        // Not a mock: Moq keeps every returned value alive
+        private class DecisionMakerStub : IMakeDownloadDecision
+        {
+            private readonly List<WeakReference> _decisions = new List<WeakReference>();
+
+            public int AcceptedInSearch { get; set; }
+            public int Searches { get; private set; }
+            public int MostAlive { get; private set; }
+
+            public List<DownloadDecision> GetRssDecision(List<ReleaseInfo> reports, bool pushedRelease = false)
+            {
+                throw new NotImplementedException();
+            }
+
+            public List<DownloadDecision> GetSearchDecision(List<ReleaseInfo> reports, SearchCriteriaBase searchCriteriaBase)
+            {
+                GC.Collect();
+                MostAlive = Math.Max(MostAlive, _decisions.Count(d => d.IsAlive));
+                Searches++;
+
+                var rejections = Searches == AcceptedInSearch ? Array.Empty<DownloadRejection>() : new[] { new DownloadRejection(DownloadRejectionReason.Unknown, "Wrong episode") };
+                var decisions = Enumerable.Range(0, 3)
+                    .Select(i => new DownloadDecision(new RemoteEpisode { Release = new ReleaseInfo { Guid = "release" + i } }, rejections))
+                    .ToList();
+
+                _decisions.AddRange(decisions.Select(d => new WeakReference(d)));
+
+                return decisions;
+            }
         }
     }
 }
