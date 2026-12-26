@@ -47,7 +47,7 @@ namespace NzbDrone.Core.Test.MediaFiles.MediaInfo
 
             probes.Count.Should().Be(1);
             second.Should().NotBeSameAs(first);
-            second.Should().BeEquivalentTo(first);
+            second.Should().BeEquivalentTo(first, options => options.Excluding(m => m.RawStreamData));
             second.Title.Should().Be("Sample Title");
         }
 

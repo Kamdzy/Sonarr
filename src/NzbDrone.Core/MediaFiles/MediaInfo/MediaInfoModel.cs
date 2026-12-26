@@ -8,6 +8,8 @@ namespace NzbDrone.Core.MediaFiles.MediaInfo
 {
     public class MediaInfoModel : IEmbeddedDocument
     {
+        // Only for the log line about an unknown format: far larger than the rest, so it is neither saved nor loaded
+        [JsonIgnore]
         public string RawStreamData { get; set; }
 
         public int SchemaRevision { get; set; }
